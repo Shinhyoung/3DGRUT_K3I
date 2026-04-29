@@ -1,3 +1,143 @@
+# 3DGRUT-K3I
+
+NVIDIA의 [3DGRUT](https://github.com/nv-tlabs/3dgrut)을 K3I([k3i.co.kr](https://k3i.co.kr)) 사내
+사용 환경(WSL2 + RTX 5070 + Intel RealSense D455)에 맞춰 확장한 포크. 다음 자동화를
+추가했습니다 — 원본 학습/렌더링 코드는 그대로 두고 `scripts/` 에 도구 형태로 제공합니다.
+
+- **Intel RealSense D455 캡처 → 학습 → PLY** 풀 파이프라인
+- **임의 MP4 영상 → PLY** 단일-명령 자동 파이프라인
+- 학습된 ckpt를 Inria-3DGS PLY 포맷으로 export
+- val/train split 우회 풀-셋 렌더 (fly-through 영상 합성용)
+
+## 검증된 환경
+
+| 항목 | 값 |
+|---|---|
+| OS | Windows 11 + WSL2 (Ubuntu 22.04) |
+| GPU | NVIDIA RTX 5070 (12GB, Blackwell sm_120) |
+| Python | 3.11 (uv 가상환경 `.venv`) |
+| CUDA | 12.8 (로컬 다운로드, `.venv/cuda-12.8.1/`) |
+| 카메라 (선택) | Intel RealSense D455 (RGB 1280×720 @ 30 fps) |
+
+설치 절차는 본 저장소의 `install_env_uv.sh` + `scripts/create_venv_cuda.sh` 흐름을
+그대로 사용합니다 (uv 기반).
+
+```bash
+sudo apt install build-essential colmap sqlite3
+curl -LsSf https://astral.sh/uv/install.sh | sh
+bash scripts/create_venv_cuda.sh 3dgrut          # .venv + CUDA 12.8 (~4GB)
+source .venv/bin/activate
+bash install_env_uv.sh 3dgrut                    # PyTorch cu128 + Kaolin + slangc
+```
+
+## 추가된 스크립트
+
+| 파일 | 한 줄 설명 |
+|---|---|
+| [scripts/record_bag.py](scripts/record_bag.py) | RealSense D455 → `.bag` (AE warm-up + 자동 락, `--ae-bias`로 휘도 보정) |
+| [scripts/extract_frames.py](scripts/extract_frames.py) | `.bag` → PNG 프레임 (타임스탬프 기반 fps 데시메이션, max-frames cap) |
+| [scripts/run_colmap.sh](scripts/run_colmap.sh) | COLMAP feature\_extractor → matcher → mapper 자동화. `--intrinsics fx,fy,cx,cy`로 공장 보정값 직접 주입 가능 (D455 등) |
+| [scripts/render_all.py](scripts/render_all.py) | 학습 ckpt에서 train+val 모든 프레임 렌더 (3DGRUT 기본 `render.py`는 val만 저장) |
+| [scripts/export_ply.py](scripts/export_ply.py) | ckpt → Inria-3DGS PLY (SuperSplat / splatviz 등에서 바로 열림) |
+| [scripts/video_to_ply.py](scripts/video_to_ply.py) | **MP4 → PLY 단일-명령 자동 파이프라인** (extract → COLMAP → undistort → downsample → train → export) |
+
+## 워크플로우 A — RealSense D455 직접 캡처
+
+```bash
+source .venv/bin/activate
+
+# 1) 60초 녹화. AE warm-up 후 락, 휘도 -30 바이어스로 highlight 보호
+python scripts/record_bag.py --bag captures/scene1.bag --duration 60 --ae-bias -30
+
+# 2) bag → 80장 PNG 프레임 (fps 5, 첫 0.5초 컷)
+python scripts/extract_frames.py --bag captures/scene1.bag --scene scene1 \
+    --fps 5 --max-frames 80 --start-sec 0.5
+
+# 3) COLMAP SfM. D455 1280x720 공장 intrinsics 직접 주입
+USE_GPU=0 ./scripts/run_colmap.sh scene1 \
+    --intrinsics 643.83,642.92,652.17,360.52
+
+# 4) 학습용 다운샘플 디렉토리 자동 생성 (factor=2 → images_2/)
+mkdir -p data/scene1/images_2 && \
+    python -c "import cv2,glob,os; \
+        [cv2.imwrite(p.replace('images/','images_2/'), \
+            cv2.resize(cv2.imread(p), None, fx=0.5, fy=0.5, \
+                interpolation=cv2.INTER_AREA), \
+            [cv2.IMWRITE_PNG_COMPRESSION,1]) \
+         for p in glob.glob('data/scene1/images/frame_*.png')]"
+
+# 5) 3DGRUT 학습 (3DGUT 래스터, downsample 2)
+python train.py --config-name apps/colmap_3dgut.yaml \
+    path=./data/scene1 out_dir=runs experiment_name=scene1_3dgut \
+    dataset.downsample_factor=2
+
+# 6) PLY export
+python scripts/export_ply.py \
+    --checkpoint runs/scene1_3dgut/<run_dir>/ckpt_last.pt \
+    --out runs/scene1_3dgut/<run_dir>/scene1.ply
+```
+
+## 워크플로우 B — 임의 MP4 영상 → PLY
+
+```bash
+python scripts/video_to_ply.py --video clip.mp4 --scene foo
+```
+
+자동 6단계:
+1. cv2로 PNG 프레임 추출 (default `--fps 5 --max-frames 120`)
+2. COLMAP SfM (default `--camera-model SIMPLE_RADIAL` — 비-PINHOLE 카메라 모델)
+3. `colmap image_undistorter` — 3DGRUT가 요구하는 PINHOLE으로 변환 (Mip-NeRF360 표준)
+4. `images_<factor>/` 자동 생성 (학습 다운샘플)
+5. 3DGRUT 학습 (`apps/colmap_3dgut.yaml`)
+6. PLY export
+
+주요 옵션: `--fps`, `--max-frames`, `--start-sec`, `--end-sec`, `--downsample-factor`,
+`--iterations`, `--camera-model`, 단계별 `--skip-{extract,colmap,undistort,downsample,train,export}`,
+`--overwrite`.
+
+휴대폰으로 약 60초 촬영한 1080p 영상 기준 **약 12~15분 안에 PLY까지** 산출됩니다 (RTX 5070).
+
+## 결과 보기
+
+생성된 `.ply`는 [SuperSplat](https://playcanvas.com/supersplat/editor)에 드래그-드롭하면
+브라우저에서 즉시 렌더됩니다. 처음 화면이 비어 보이면 **`F` 키**로 카메라 자동 핏.
+
+WSL2 환경에서 `playground.py`의 polyscope 윈도우는 WSLg DXGK 한계로 SIGSEGV가 발생할 수
+있어 (`misc dxg: dxgkio_query_adapter_info: Ioctl failed: -22`), `scripts/render_all.py`로
+PNG 시퀀스 → MP4 합성을 권장합니다:
+
+```bash
+python scripts/render_all.py \
+    --checkpoint runs/<scene>_3dgut/<run>/ckpt_last.pt \
+    --out-dir   runs/<scene>_3dgut/<run>/full_render \
+    --path      ./data/<scene>
+# 결과: <out-dir>/<exp>/<run>/ours_<step>/{renders,gt}/00000..00079.png
+```
+
+## 알려진 제약 / 트러블슈팅
+
+- **3DGRUT가 `SIMPLE_RADIAL` / `OPENCV` 카메라 모델을 직접 지원하지 않음** — `dataset_colmap.py`가
+  PINHOLE / SIMPLE\_PINHOLE / OPENCV\_FISHEYE만 허용. `video_to_ply.py`는
+  `colmap image_undistorter`로 자동 변환.
+- **`test_split_interval=0` 이 colmap 데이터셋에서 OOB 에러를 일으킴** —
+  `scripts/render_all.py`는 `=1`로 회피.
+- **RealSense in WSL2** — `usbipd-win` USB 패스스루 + `librealsense` udev 규칙 +
+  사용자 `video` 그룹 가입 + (기본 빌드는) `chmod 666 /dev/video*`. 영구 적용은 WSL `systemd=true` 필요.
+- **WSLg + RTX 5070 polyscope SIGSEGV** — `playground.py` 사용 불가. 위에 언급한 PNG → MP4 우회.
+- **3DGRUT의 `train_colmap.sh` 흐름은 사전 다운샘플된 `images_<factor>/` 디렉토리를 요구** —
+  `video_to_ply.py`는 자동 생성, RealSense 워크플로우는 수동 생성 (위 4단계).
+
+## 라이선스
+
+NVIDIA 3DGRUT은 Apache 2.0. 본 포크의 추가 스크립트도 동일 라이선스를 따릅니다.
+
+---
+
+## 원본 3DGRUT README
+
+아래는 NVIDIA `nv-tlabs/3dgrut`의 원본 README 내용입니다. 모델/벤치마크/학습 옵션
+설명은 모두 원본 그대로 보존되어 있으며 K3I 포크에서 동작합니다.
+
 <p align="center">
   <img height="100" src="assets/3dgrut_logo.png">
 </p>

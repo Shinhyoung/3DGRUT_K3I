@@ -19,6 +19,8 @@ utils/ngc/grid_search_configs
 
 imgui.ini
 data
+captures/
+*.bag
 
 thirdparty/kaolin/
 
